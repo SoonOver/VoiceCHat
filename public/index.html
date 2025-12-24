@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PicoVoice</title>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <style>
+        body {
+            font-family: 'Segoe UI', sans-serif;
+            background: #1a1a1a;
+            color: #fff;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+        }
+
+        .container {
+            text-align: center;
+            background: #2d2d2d;
+            padding: 2rem;
+            border-radius: 12px;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+            max-width: 90%;
+        }
+
+        h1 {
+            margin-bottom: 0.5rem;
+            color: #4CAF50;
+        }
+
+        .pin-box {
+            background: #000;
+            color: #0f0;
+            font-family: monospace;
+            font-size: 3rem;
+            padding: 15px 30px;
+            border-radius: 10px;
+            border: 2px dashed #444;
+            margin: 20px 0;
+            letter-spacing: 5px;
+        }
+
+        .btn {
+            background: #4CAF50;
+            border: none;
+            color: white;
+            padding: 10px 20px;
+            border-radius: 20px;
+            cursor: pointer;
+            font-size: 1rem;
+            margin-top: 15px;
+        }
+
+        .btn.red {
+            background: #f44336;
+        }
+
+        #peersArea {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            margin-top: 20px;
+            gap: 10px;
+        }
+
+        .player-card {
+            background: #3d3d3d;
+            padding: 8px 15px;
+            border-radius: 20px;
+            font-size: 0.9rem;
+            border: 1px solid #4CAF50;
+        }
+
+        .instruction {
+            color: #aaa;
+            margin-bottom: 20px;
+        }
+    </style>
+</head>
+
+<body>
+    <!-- Login Screen -->
+    <div class="container" id="loginScreen">
+        <h1>PicoVoice 🎙️</h1>
+        <p class="instruction">Open Minecraft Chat and type:</p>
+        <div class="pin-box" id="pinDisplay">...</div>
+        <p id="statusText">Generating PIN...</p>
+    </div>
+
+    <!-- Active Call Screen -->
+    <div class="container" id="activeScreen" style="display: none;">
+        <h1>Connected</h1>
+        <p id="playerName" style="color: #4CAF50; font-weight: bold;">Player Name</p>
+        <div id="peersArea"></div>
+        <button class="btn red" onclick="location.reload()">Disconnect</button>
+    </div>
+
+    <script>
+        let myPin = null;
+        let checkInterval = null;
+        let peer;
+        let myStream;
+        let myId;
+        const peers = {};
+        const calls = {};
+        const players = {};
+
+        // 1. Get PIN from Server
+        fetch('/api/get_pin')
+            .then(res => res.json())
+            .then(data => {
+                myPin = data.pin;
+                document.getElementById('pinDisplay').innerText = "/voice " + myPin;
+                document.getElementById('statusText').innerText = "Waiting for you to type command...";
+                startPolling();
+            })
+            .catch(err => {
+                document.getElementById('statusText').innerText = "Server Error: " + err;
+            });
+
+        // 2. Poll waiting for claim
+        function startPolling() {
+            checkInterval = setInterval(async () => {
+                if (!myPin) return;
+                try {
+                    const res = await fetch('/api/check_pin/' + myPin);
+                    const data = await res.json();
+
+                    if (data.status === 'claimed') {
+                        clearInterval(checkInterval);
+                        loginSuccess(data.uuid, data.name);
+                    }
+                } catch (e) { }
+            }, 1000);
+        }
+
+        // 3. Login
+        async function loginSuccess(uuid, name) {
+            document.getElementById('loginScreen').style.display = 'none';
+            document.getElementById('activeScreen').style.display = 'block';
+            document.getElementById('playerName').innerText = "Logged in as: " + name;
+
+            try {
+                myStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+                // Init PeerJS (Using free cloud server)
+                peer = new Peer(uuid, { debug: 1 });
+
+                peer.on('open', (id) => {
+                    myId = id;
+                    startPositionLoop();
+                });
+
+                peer.on('call', (call) => {
+                    call.answer(myStream);
+                    handleStream(call);
+                });
+
+            } catch (err) {
+                alert("Microphone access failed! " + err);
+            }
+        }
+
+        function handleStream(call) {
+            call.on('stream', (userStream) => {
+                if (!calls[call.peer]) {
+                    const audio = document.createElement('audio');
+                    audio.srcObject = userStream;
+                    audio.play();
+                    calls[call.peer] = { call, audio };
+                }
+            });
+        }
+
+        function connectToPeer(peerId) {
+            if (calls[peerId] || peerId === myId) return;
+            const call = peer.call(peerId, myStream);
+            handleStream(call);
+        }
+
+        // 4. Update Loop
+        async function startPositionLoop() {
+            setInterval(async () => {
+                try {
+                    const res = await fetch('/api/positions');
+                    const data = await res.json();
+                    const peersDiv = document.getElementById('peersArea');
+                    peersDiv.innerHTML = '';
+
+                    if (data[myId]) players[myId] = data[myId];
+
+                    for (const [pid, pos] of Object.entries(data)) {
+                        if (pid === myId) continue;
+
+                        // Check World & Distance
+                        if (players[myId] && pos.world === players[myId].world) {
+                            const dist = Math.sqrt(
+                                Math.pow(pos.x - players[myId].x, 2) +
+                                Math.pow(pos.y - players[myId].y, 2) +
+                                Math.pow(pos.z - players[myId].z, 2)
+                            );
+
+                            if (dist < 30) {
+                                // Connect logic
+                                if (!calls[pid]) connectToPeer(pid);
+
+                                // Volume logic
+                                if (calls[pid] && calls[pid].audio) {
+                                    let vol = 1 - (dist / 30);
+                                    calls[pid].audio.volume = Math.max(0, vol);
+                                }
+
+                                // Visual
+                                peersDiv.innerHTML += `<div class="player-card" style="opacity:${1 - (dist / 40)}">${pos.name} (${Math.round(dist)}m)</div>`;
+                            } else {
+                                // Mute if far
+                                if (calls[pid] && calls[pid].audio) calls[pid].audio.volume = 0;
+                            }
+                        }
+                    }
+                } catch (e) { }
+            }, 1000);
+        }
+    </script>
+</body>
+
+</html>
